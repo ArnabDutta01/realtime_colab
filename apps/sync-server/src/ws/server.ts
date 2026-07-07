@@ -7,6 +7,7 @@
  * - Sync Handler (y-protocols message processing)
  * - Presence Manager (awareness/cursor state)
  * - Heartbeat Manager (keepalive, dead peer detection)
+ * - Persistence Bridge (PG-backed durability)  ← Chunk 2
  *
  * This is the "hot path" — only WebSocket concerns live here.
  * HTTP/REST endpoints live in the separate API server (Fastify).
@@ -32,12 +33,17 @@ import { ConnectionManager, type ClientSession, type WebSocketHandle } from './c
 import { SyncHandler } from './sync-handler.js';
 import { PresenceManager } from '../presence/manager.js';
 import { HeartbeatManager } from './heartbeat.js';
+import { PersistenceBridge, type PersistenceBridgeConfig } from '../persistence/bridge.js';
 
 const logger = pino({ name: 'ws-server' });
 
 export interface ServerConfig {
   port: number;
   host?: string;
+  /** PostgreSQL connection string. If provided, enables persistence. */
+  databaseUrl?: string;
+  /** PG pool size (default 20). */
+  poolSize?: number;
 }
 
 /** Per-socket user data attached by uWS */
@@ -59,9 +65,10 @@ export class SyncServer {
   private syncHandler: SyncHandler;
   private presenceManager: PresenceManager;
   private heartbeatManager: HeartbeatManager;
+  private persistenceBridge: PersistenceBridge | null = null;
   private isShuttingDown = false;
 
-  constructor() {
+  constructor(config?: { databaseUrl?: string; poolSize?: number }) {
     this.docRegistry = new DocumentRegistry();
     this.connectionManager = new ConnectionManager();
     this.syncHandler = new SyncHandler(this.docRegistry, this.connectionManager);
@@ -74,12 +81,25 @@ export class SyncServer {
       this.docRegistry.release(session.docId);
     });
 
+    // Initialize persistence if a database URL is provided
+    if (config?.databaseUrl) {
+      this.persistenceBridge = new PersistenceBridge({
+        databaseUrl: config.databaseUrl,
+        poolSize: config.poolSize,
+      });
+      this.persistenceBridge.attach(this.docRegistry);
+      logger.info('persistence layer enabled');
+    } else {
+      logger.info('running without persistence (in-memory only)');
+    }
+
     this.app = this.createApp();
   }
 
   /** Expose for testing */
   getDocRegistry(): DocumentRegistry { return this.docRegistry; }
   getConnectionManager(): ConnectionManager { return this.connectionManager; }
+  getPersistenceBridge(): PersistenceBridge | null { return this.persistenceBridge; }
 
   private createApp(): uWS.TemplatedApp {
     return uWS.App().ws<SocketData>('/d/:docId', {
@@ -169,16 +189,30 @@ export class SyncServer {
           // Set up awareness for this doc
           const awareness = this.presenceManager.getOrCreate(data.docId, doc);
 
-          // Set up the doc update listener (only on first subscriber)
+          // Set up the doc update listener and persistence hooks (only on first subscriber)
           const entry = this.docRegistry.getEntry(data.docId);
           if (entry && entry.subscriberCount === 1) {
             this.syncHandler.setupDocUpdateListener(data.docId, doc);
-          }
 
-          // Register doc destroy callback to clean up awareness
-          this.docRegistry.onDestroy(data.docId, () => {
-            this.presenceManager.destroy(data.docId);
-          });
+            // Chunk 2: install persistence hooks (update listener → append writer)
+            if (this.persistenceBridge) {
+              this.persistenceBridge.setupDocPersistence(data.docId, doc);
+            }
+
+            // Register doc destroy callbacks once per doc lifecycle (not per subscriber)
+            this.docRegistry.onDestroy(data.docId, () => {
+              this.presenceManager.destroy(data.docId);
+            });
+
+            if (this.persistenceBridge) {
+              const bridge = this.persistenceBridge;
+              this.docRegistry.onDestroy(data.docId, () => {
+                bridge.teardownDocPersistence(data.docId, doc, 'idle').catch((err) => {
+                  logger.error({ docId: data.docId, err }, 'persistence teardown failed on destroy');
+                });
+              });
+            }
+          }
 
           // Initiate sync handshake — send server state to client
           await this.syncHandler.initSync(session, data.docId);
@@ -226,6 +260,12 @@ export class SyncServer {
               if (dropped) {
                 logger.warn({ socketId: data.socketId, role: data.role }, 'dropped after role violations');
               }
+              return;
+            }
+
+            // Chunk 2: reject updates if the doc is in degraded mode
+            if (this.persistenceBridge?.isDegraded(data.docId)) {
+              logger.warn({ socketId: data.socketId, docId: data.docId }, 'rejecting update — doc is degraded');
               return;
             }
 
@@ -298,6 +338,11 @@ export class SyncServer {
           this.heartbeatManager.start();
           this.presenceManager.startPruner();
 
+          // Chunk 2: start the persistence layer
+          if (this.persistenceBridge) {
+            this.persistenceBridge.start();
+          }
+
           resolve();
         } else {
           reject(new Error(`Failed to listen on ${host}:${config.port}`));
@@ -309,7 +354,7 @@ export class SyncServer {
   /**
    * Graceful shutdown:
    * 1. Stop accepting new connections
-   * 2. Flush all resident docs (Chunk 2 concern — no-op for now)
+   * 2. Flush all resident docs via persistence bridge (20s deadline)
    * 3. Close all sockets with GOING_AWAY
    * 4. Stop background tasks
    */
@@ -320,6 +365,11 @@ export class SyncServer {
     // Stop background tasks
     this.heartbeatManager.stop();
     this.presenceManager.stopPruner();
+
+    // Chunk 2: flush and shut down persistence
+    if (this.persistenceBridge) {
+      await this.persistenceBridge.shutdown();
+    }
 
     // Close all connections
     this.connectionManager.dropAll(CloseCode.GOING_AWAY, CLOSE_REASONS[CloseCode.GOING_AWAY]);

@@ -5,13 +5,26 @@
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
   "scripts": {
-    "build": "tsc --build"
+    "build": "tsc --build",
+    "test": "vitest run",
+    "test:watch": "vitest"
   },
   "dependencies": {
-    "@collab/protocol": "*"
+    "@collab/protocol": "*",
+    "pg": "^8.16.0",
+    "pino": "^10.3.1",
+    "yjs": "^13.6.31"
   },
   "devDependencies": {
-    "typescript": "^5.7.0"
+    "@types/pg": "^8.15.4",
+    "typescript": "^5.7.0",
+    "vitest": "^3.2.0"
   }
 }
