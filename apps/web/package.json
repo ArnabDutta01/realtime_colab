@@ -1,0 +1,12 @@
+{
+  "name": "@collab/web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "echo 'Web client not yet implemented'"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.0"
+  }
+}
