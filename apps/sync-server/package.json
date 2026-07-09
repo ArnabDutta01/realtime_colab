@@ -12,6 +12,7 @@
   "dependencies": {
     "@collab/crdt-persistence": "*",
     "@collab/protocol": "^0.1.0",
+    "ioredis": "^5.11.1",
     "lib0": "^0.2.117",
     "pg": "^8.16.0",
     "pino": "^10.3.1",

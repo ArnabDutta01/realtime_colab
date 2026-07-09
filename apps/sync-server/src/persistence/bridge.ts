@@ -42,6 +42,12 @@ export class PersistenceBridge {
   private pool: Pool;
   private registry: DocumentRegistry | null = null;
   private docStates = new Map<string, DocPersistenceState>();
+  /**
+   * Optional callback to trigger compaction via Redis Streams (Chunk 3).
+   * When set, compaction is delegated to the compactor worker via XADD
+   * instead of running in-process.
+   */
+  private compactionTrigger: ((docId: string) => Promise<void>) | null = null;
 
   constructor(config: PersistenceBridgeConfig) {
     this.pool = new Pool({
@@ -98,6 +104,15 @@ export class PersistenceBridge {
     });
 
     logger.info('persistence bridge attached to document registry');
+  }
+
+  /**
+   * Set a callback that triggers compaction via Redis Streams XADD.
+   * When the Redis broker is available, this replaces the in-process
+   * compaction with an async job dispatched to the compactor worker.
+   */
+  setCompactionTrigger(trigger: (docId: string) => Promise<void>): void {
+    this.compactionTrigger = trigger;
   }
 
   /**
@@ -160,10 +175,17 @@ export class PersistenceBridge {
       }
     }
 
-    // Schedule a compaction check (non-blocking)
-    this.persistence.compactIfNeeded(docId).catch((err) => {
-      logger.error({ docId, err }, 'post-teardown compaction failed');
-    });
+    // Trigger compaction: prefer Redis-based trigger (Chunk 3) if available,
+    // otherwise fall back to in-process compaction.
+    if (this.compactionTrigger) {
+      this.compactionTrigger(docId).catch((err) => {
+        logger.error({ docId, err }, 'redis compaction trigger failed');
+      });
+    } else {
+      this.persistence.compactIfNeeded(docId).catch((err) => {
+        logger.error({ docId, err }, 'post-teardown compaction failed');
+      });
+    }
 
     // Clean up writer buffers
     this.persistence.removeDoc(docId);

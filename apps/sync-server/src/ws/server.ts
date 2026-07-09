@@ -8,6 +8,7 @@
  * - Presence Manager (awareness/cursor state)
  * - Heartbeat Manager (keepalive, dead peer detection)
  * - Persistence Bridge (PG-backed durability)  ← Chunk 2
+ * - Redis Broker (cross-instance pub/sub)      ← Chunk 3
  *
  * This is the "hot path" — only WebSocket concerns live here.
  * HTTP/REST endpoints live in the separate API server (Fastify).
@@ -34,6 +35,7 @@ import { SyncHandler } from './sync-handler.js';
 import { PresenceManager } from '../presence/manager.js';
 import { HeartbeatManager } from './heartbeat.js';
 import { PersistenceBridge, type PersistenceBridgeConfig } from '../persistence/bridge.js';
+import { RedisBroker, type RedisBrokerConfig } from '../broker/redis-broker.js';
 
 const logger = pino({ name: 'ws-server' });
 
@@ -44,6 +46,8 @@ export interface ServerConfig {
   databaseUrl?: string;
   /** PG pool size (default 20). */
   poolSize?: number;
+  /** Redis connection URL. If provided, enables cross-instance sync. */
+  redisUrl?: string;
 }
 
 /** Per-socket user data attached by uWS */
@@ -66,9 +70,10 @@ export class SyncServer {
   private presenceManager: PresenceManager;
   private heartbeatManager: HeartbeatManager;
   private persistenceBridge: PersistenceBridge | null = null;
+  private redisBroker: RedisBroker | null = null;
   private isShuttingDown = false;
 
-  constructor(config?: { databaseUrl?: string; poolSize?: number }) {
+  constructor(config?: { databaseUrl?: string; poolSize?: number; redisUrl?: string }) {
     this.docRegistry = new DocumentRegistry();
     this.connectionManager = new ConnectionManager();
     this.syncHandler = new SyncHandler(this.docRegistry, this.connectionManager);
@@ -93,6 +98,23 @@ export class SyncServer {
       logger.info('running without persistence (in-memory only)');
     }
 
+    // Initialize Redis broker for cross-instance sync
+    if (config?.redisUrl) {
+      this.redisBroker = new RedisBroker({ redisUrl: config.redisUrl });
+      this.redisBroker.attach(this.docRegistry, this.connectionManager, this.presenceManager);
+      logger.info({ instanceId: this.redisBroker.instanceId }, 'redis broker enabled');
+
+      // Wire compaction triggers through Redis Streams when both systems are active
+      if (this.persistenceBridge) {
+        const broker = this.redisBroker;
+        this.persistenceBridge.setCompactionTrigger(async (docId: string) => {
+          await broker.triggerCompaction(docId);
+        });
+      }
+    } else {
+      logger.info('running without redis broker (single instance)');
+    }
+
     this.app = this.createApp();
   }
 
@@ -100,6 +122,7 @@ export class SyncServer {
   getDocRegistry(): DocumentRegistry { return this.docRegistry; }
   getConnectionManager(): ConnectionManager { return this.connectionManager; }
   getPersistenceBridge(): PersistenceBridge | null { return this.persistenceBridge; }
+  getRedisBroker(): RedisBroker | null { return this.redisBroker; }
 
   private createApp(): uWS.TemplatedApp {
     return uWS.App().ws<SocketData>('/d/:docId', {
@@ -199,6 +222,41 @@ export class SyncServer {
               this.persistenceBridge.setupDocPersistence(data.docId, doc);
             }
 
+            // Chunk 3: subscribe to Redis channels for cross-instance sync
+            if (this.redisBroker) {
+              const broker = this.redisBroker;
+              broker.subscribeDoc(data.docId).catch((err) => {
+                logger.error({ docId: data.docId, err }, 'redis subscribe failed');
+              });
+
+              // Hook into Y.Doc updates to publish to Redis for other instances.
+              // Use a named origin to distinguish local client edits from remote
+              // Redis updates — only publish edits that originated from local clients.
+              doc.on('update', (update: Uint8Array, origin: unknown) => {
+                // Don't re-publish updates that came from Redis (origin === 'redis')
+                if (origin === 'redis') return;
+                broker.publishSyncUpdate(data.docId, update);
+              });
+
+              // Hook into awareness updates to publish cross-instance.
+              // The PresenceManager already broadcasts locally; here we also
+              // publish to Redis so other instances receive awareness changes.
+              const awarenessInstance = this.presenceManager.get(data.docId);
+              if (awarenessInstance) {
+                // Import is already available at module level in presence/manager.ts
+                // but we need the raw encoder here. Use the y-protocols export directly.
+                const { encodeAwarenessUpdate: encodeAU } = await import('y-protocols/awareness');
+                awarenessInstance.on('update', ({ added, updated, removed }: {
+                  added: number[]; updated: number[]; removed: number[];
+                }) => {
+                  const changedClients = [...added, ...updated, ...removed];
+                  if (changedClients.length === 0) return;
+                  const encodedUpdate = encodeAU(awarenessInstance, changedClients);
+                  broker.publishAwarenessUpdate(data.docId, encodedUpdate);
+                });
+              }
+            }
+
             // Register doc destroy callbacks once per doc lifecycle (not per subscriber)
             this.docRegistry.onDestroy(data.docId, () => {
               this.presenceManager.destroy(data.docId);
@@ -209,6 +267,16 @@ export class SyncServer {
               this.docRegistry.onDestroy(data.docId, () => {
                 bridge.teardownDocPersistence(data.docId, doc, 'idle').catch((err) => {
                   logger.error({ docId: data.docId, err }, 'persistence teardown failed on destroy');
+                });
+              });
+            }
+
+            // Chunk 3: unsubscribe from Redis on doc destroy
+            if (this.redisBroker) {
+              const broker = this.redisBroker;
+              this.docRegistry.onDestroy(data.docId, () => {
+                broker.unsubscribeDoc(data.docId).catch((err) => {
+                  logger.error({ docId: data.docId, err }, 'redis unsubscribe failed on destroy');
                 });
               });
             }
@@ -329,7 +397,7 @@ export class SyncServer {
     return new Promise<void>((resolve, reject) => {
       const host = config.host || '0.0.0.0';
 
-      this.app.listen(host, config.port, (socket) => {
+      this.app.listen(host, config.port, async (socket) => {
         if (socket) {
           this.listenSocket = socket;
           logger.info({ host, port: config.port }, 'sync server listening');
@@ -341,6 +409,16 @@ export class SyncServer {
           // Chunk 2: start the persistence layer
           if (this.persistenceBridge) {
             this.persistenceBridge.start();
+          }
+
+          // Chunk 3: connect Redis broker
+          if (this.redisBroker) {
+            try {
+              await this.redisBroker.start();
+            } catch (err) {
+              logger.error({ err }, 'redis broker failed to start — running single-instance');
+              this.redisBroker = null;
+            }
           }
 
           resolve();
@@ -365,6 +443,11 @@ export class SyncServer {
     // Stop background tasks
     this.heartbeatManager.stop();
     this.presenceManager.stopPruner();
+
+    // Chunk 3: shut down Redis broker
+    if (this.redisBroker) {
+      await this.redisBroker.shutdown();
+    }
 
     // Chunk 2: flush and shut down persistence
     if (this.persistenceBridge) {

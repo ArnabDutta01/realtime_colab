@@ -84,11 +84,15 @@ export class SyncHandler {
     const decoder = decoding.createDecoder(syncPayload);
     const encoder = encoding.createEncoder();
 
+    // Pass the client's socketId as the transaction origin so:
+    // 1. The doc update listener can exclude the sender from broadcast
+    // 2. The persistence bridge records the correct origin UID
+    // 3. The Redis publish hook can attribute the update source
     const messageType = syncProtocol.readSyncMessage(
       decoder,
       encoder,
       doc,
-      null, // no transaction origin for server-side application
+      session.socketId,
     );
 
     // If there's a response to send back (e.g., SyncStep2 reply to client's SyncStep1)
@@ -98,14 +102,8 @@ export class SyncHandler {
       this.connectionManager.sendTo(session.socketId, responseMessage);
     }
 
-    // messageType 2 = Update — broadcast to other subscribers
-    // messageType 0 = SyncStep1 (request), messageType 1 = SyncStep2 (initial state)
-    // Updates (type 2) should be relayed to all other clients
-    if (messageType === 2) {
-      // Re-encode the update for broadcast (the original payload is the update)
-      const broadcastMessage = encodeSyncMessage(syncPayload);
-      this.connectionManager.broadcast(docId, broadcastMessage, session.socketId);
-    }
+    // Broadcast is handled by the doc 'update' event listener (setupDocUpdateListener)
+    // which automatically excludes the origin socketId and publishes to Redis.
   }
 
   /**
@@ -117,8 +115,13 @@ export class SyncHandler {
    */
   setupDocUpdateListener(docId: string, doc: Y.Doc): void {
     doc.on('update', (update: Uint8Array, origin: string | null) => {
-      const message = encodeSyncMessage(update);
-      // origin is the socketId of the client that made the edit (if set)
+      // Wrap the raw Yjs update in y-protocols sync format (adds messageType=2 prefix)
+      // before wrapping in our protocol's SYNC envelope.
+      const innerEncoder = encoding.createEncoder();
+      syncProtocol.writeUpdate(innerEncoder, update);
+      const syncPayload = encoding.toUint8Array(innerEncoder);
+      const message = encodeSyncMessage(syncPayload);
+      // origin is the socketId of the client that made the edit, or 'redis' for cross-instance
       this.connectionManager.broadcast(docId, message, origin ?? undefined);
     });
   }
