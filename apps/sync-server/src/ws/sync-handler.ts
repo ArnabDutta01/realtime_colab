@@ -35,7 +35,7 @@ export class SyncHandler {
   async initSync(session: ClientSession, docId: string): Promise<void> {
     const doc = this.docRegistry.get(docId);
     if (!doc) {
-      logger.error({ docId, socketId: session.socketId }, 'initSync called but doc not loaded');
+      logger.error({ event: 'init_sync_no_doc', docId, socketId: session.socketId }, 'initSync called but doc not loaded');
       return;
     }
 
@@ -55,7 +55,7 @@ export class SyncHandler {
 
     this.connectionManager.sendTo(session.socketId, message2);
 
-    logger.debug({ docId, socketId: session.socketId }, 'sync handshake initiated');
+    logger.debug({ event: 'sync_handshake_initiated', docId, socketId: session.socketId }, 'sync handshake initiated');
   }
 
   /**
@@ -71,13 +71,13 @@ export class SyncHandler {
   handleSyncMessage(session: ClientSession, docId: string, syncPayload: Uint8Array): void {
     const doc = this.docRegistry.get(docId);
     if (!doc) {
-      logger.warn({ docId, socketId: session.socketId }, 'sync message for unloaded doc');
+      logger.warn({ event: 'sync_msg_no_doc', docId, socketId: session.socketId }, 'sync message for unloaded doc');
       return;
     }
 
     // Buffer if hydrating
     if (this.docRegistry.bufferIfHydrating(docId, syncPayload)) {
-      logger.debug({ docId, socketId: session.socketId }, 'buffered update during hydration');
+      logger.debug({ event: 'update_buffered_hydration', docId, socketId: session.socketId }, 'buffered update during hydration');
       return;
     }
 

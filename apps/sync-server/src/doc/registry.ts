@@ -66,7 +66,7 @@ export class DocumentRegistry {
       if (entry.destroyTimer !== null) {
         clearTimeout(entry.destroyTimer);
         entry.destroyTimer = null;
-        logger.debug({ docId }, 'cancelled idle destruction — new subscriber');
+        logger.debug({ docId, event: 'idle_destroy_cancelled' }, 'cancelled idle destruction — new subscriber');
       }
 
       // If hydration is in progress, wait for it
@@ -106,11 +106,15 @@ export class DocumentRegistry {
         const snapshot = await this.hydrationProvider(docId);
         if (snapshot && snapshot.length > 0) {
           Y.applyUpdate(doc, snapshot);
-          logger.info({ docId, snapshotBytes: snapshot.length }, 'hydrated from storage');
+          logger.info({
+            docId,
+            event: 'hydration_complete',
+            snapshotBytes: snapshot.length,
+          }, 'hydrated from storage');
         }
       }
     } catch (err) {
-      logger.error({ docId, err }, 'hydration failed — doc starts empty');
+      logger.error({ docId, event: 'hydration_failed', err }, 'hydration failed — doc starts empty');
       // The doc continues as empty; better than blocking all subscribers.
       // In a production system with persistence, this would trigger a degraded mode.
     }
@@ -158,7 +162,11 @@ export class DocumentRegistry {
       entry.destroyTimer = setTimeout(() => {
         this.destroy(docId, 'idle');
       }, DOC_IDLE_DESTROY_MS);
-      logger.debug({ docId, graceMs: DOC_IDLE_DESTROY_MS }, 'starting idle destruction timer');
+      logger.debug({
+        docId,
+        event: 'idle_destroy_scheduled',
+        graceMs: DOC_IDLE_DESTROY_MS,
+      }, 'starting idle destruction timer');
     }
   }
 
@@ -206,7 +214,7 @@ export class DocumentRegistry {
 
     entry.doc.destroy();
     this.docs.delete(docId);
-    logger.info({ docId, reason }, 'doc destroyed');
+    logger.info({ docId, event: 'doc_destroyed', reason }, 'doc destroyed');
   }
 
   /**
@@ -246,7 +254,7 @@ export class DocumentRegistry {
 
     const target = idleVictim ?? victim;
     if (target) {
-      logger.warn({ docId: target.docId }, 'evicting doc due to capacity limit');
+      logger.warn({ docId: target.docId, event: 'doc_evicted' }, 'evicting doc due to capacity limit');
       this.destroy(target.docId, 'eviction');
     }
   }

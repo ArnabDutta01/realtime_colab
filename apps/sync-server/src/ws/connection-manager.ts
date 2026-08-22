@@ -5,7 +5,7 @@
  * - Track all active sessions grouped by docId
  * - Broadcast messages to all subscribers of a doc (with sender exclusion)
  * - Monitor backpressure per socket and drop slow consumers
- * - Enforce per-message role authorization
+ * - Enforce per-message role authorization (3 violations → 4403 drop)
  */
 
 import pino from 'pino';
@@ -84,6 +84,7 @@ export class ConnectionManager {
     docMap.set(session.socketId, session);
 
     logger.info({
+      event: 'session_registered',
       socketId: session.socketId,
       userId: session.userId,
       docId: session.docId,
@@ -109,8 +110,10 @@ export class ConnectionManager {
     }
 
     logger.info({
+      event: 'session_unregistered',
       socketId: session.socketId,
       docId: session.docId,
+      userId: session.userId,
     }, 'session unregistered');
 
     return session;
@@ -151,7 +154,13 @@ export class ConnectionManager {
       try {
         session.ws.send(payload, true);
       } catch (err) {
-        logger.warn({ socketId, docId, err }, 'send failed during broadcast');
+        logger.warn({
+          event: 'broadcast_send_failed',
+          socketId,
+          docId,
+          userId: session.userId,
+          err,
+        }, 'send failed during broadcast');
       }
     }
   }
@@ -186,8 +195,10 @@ export class ConnectionManager {
         if (session.backpressureSince === 0) {
           session.backpressureSince = now;
           logger.warn({
+            event: 'backpressure_exceeded',
             socketId: session.socketId,
             docId: session.docId,
+            userId: session.userId,
             bufferedBytes: buffered,
           }, 'backpressure threshold exceeded — monitoring');
         } else if (now - session.backpressureSince > BACKPRESSURE_DURATION_MS) {
@@ -201,7 +212,7 @@ export class ConnectionManager {
 
   /**
    * Record a role violation (e.g. viewer sending SYNC updates).
-   * Drops the session after ROLE_VIOLATION_LIMIT violations.
+   * Discards the update, flags the session, and drops after 3 violations.
    *
    * Returns true if the session was dropped.
    */
@@ -211,13 +222,22 @@ export class ConnectionManager {
 
     session.roleViolations++;
     logger.warn({
+      event: 'role_violation',
       socketId,
       docId: session.docId,
       userId: session.userId,
       violations: session.roleViolations,
-    }, 'role violation — unauthorized message');
+      limit: ROLE_VIOLATION_LIMIT,
+    }, 'role violation — unauthorized message discarded');
 
     if (session.roleViolations >= ROLE_VIOLATION_LIMIT) {
+      logger.warn({
+        event: 'role_violation_drop',
+        socketId,
+        docId: session.docId,
+        userId: session.userId,
+        violations: session.roleViolations,
+      }, 'dropping session — role violation limit exceeded');
       this.drop(socketId, CloseCode.PERMISSION_DENIED, 'repeated unauthorized messages');
       return true;
     }
@@ -232,6 +252,7 @@ export class ConnectionManager {
     if (!session) return;
 
     logger.warn({
+      event: 'session_dropped',
       socketId,
       docId: session.docId,
       userId: session.userId,

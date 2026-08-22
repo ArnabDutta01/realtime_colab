@@ -187,8 +187,8 @@ describe('Multi-Instance Horizontal Scale', () => {
     }
 
     // Start two server instances sharing the same Redis
-    serverA = new SyncServer({ redisUrl: REDIS_URL });
-    serverB = new SyncServer({ redisUrl: REDIS_URL });
+    serverA = new SyncServer({ redisUrl: REDIS_URL, disableRateLimiting: true });
+    serverB = new SyncServer({ redisUrl: REDIS_URL, disableRateLimiting: true });
 
     await serverA.listen({ port: PORT_A, host: '127.0.0.1' });
     await serverB.listen({ port: PORT_B, host: '127.0.0.1' });

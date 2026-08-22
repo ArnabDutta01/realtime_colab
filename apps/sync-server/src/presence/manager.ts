@@ -91,7 +91,7 @@ export class PresenceManager {
     });
 
     this.awarenessMap.set(docId, awareness);
-    logger.debug({ docId }, 'awareness created');
+    logger.debug({ docId, event: 'awareness_created' }, 'awareness created');
     return awareness;
   }
 
@@ -108,14 +108,14 @@ export class PresenceManager {
   applyUpdate(docId: string, update: Uint8Array): void {
     const awareness = this.awarenessMap.get(docId);
     if (!awareness) {
-      logger.warn({ docId }, 'awareness update for unknown doc — discarding');
+      logger.warn({ docId, event: 'awareness_update_unknown_doc' }, 'awareness update for unknown doc — discarding');
       return;
     }
 
     try {
       applyAwarenessUpdate(awareness, update, null);
     } catch (err) {
-      logger.warn({ docId, err }, 'failed to apply awareness update');
+      logger.warn({ docId, event: 'awareness_update_failed', err }, 'failed to apply awareness update');
     }
   }
 
@@ -141,7 +141,7 @@ export class PresenceManager {
     if (!awareness) return;
 
     removeAwarenessStates(awareness, [awarenessClientId], null);
-    logger.debug({ docId, awarenessClientId }, 'removed client awareness state');
+    logger.debug({ docId, awarenessClientId, event: 'awareness_client_removed' }, 'removed client awareness state');
   }
 
   /**
@@ -153,7 +153,7 @@ export class PresenceManager {
 
     awareness.destroy();
     this.awarenessMap.delete(docId);
-    logger.debug({ docId }, 'awareness destroyed');
+    logger.debug({ docId, event: 'awareness_destroyed' }, 'awareness destroyed');
   }
 
   /**
@@ -189,7 +189,7 @@ export class PresenceManager {
 
       if (staleClients.length > 0) {
         removeAwarenessStates(awareness, staleClients, null);
-        logger.debug({ docId, pruned: staleClients.length }, 'pruned stale awareness entries');
+        logger.debug({ docId, event: 'awareness_pruned', pruned: staleClients.length }, 'pruned stale awareness entries');
       }
     }
   }

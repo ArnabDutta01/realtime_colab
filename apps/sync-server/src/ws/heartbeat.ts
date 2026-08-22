@@ -48,7 +48,7 @@ export class HeartbeatManager {
       this.interval.unref();
     }
 
-    logger.info({ intervalMs: HEARTBEAT_INTERVAL_MS }, 'heartbeat started');
+    logger.info({ event: 'heartbeat_started', intervalMs: HEARTBEAT_INTERVAL_MS }, 'heartbeat started');
   }
 
   /**
@@ -59,7 +59,7 @@ export class HeartbeatManager {
       clearInterval(this.interval);
       this.interval = null;
     }
-    logger.info('heartbeat stopped');
+    logger.info({ event: 'heartbeat_stopped' }, 'heartbeat stopped');
   }
 
   /**
@@ -94,7 +94,7 @@ export class HeartbeatManager {
 
     // Terminate dead peers — not gracefully closed, assume dead
     for (const socketId of deadPeers) {
-      logger.warn({ socketId }, 'dead peer — no pong received, terminating');
+      logger.warn({ event: 'dead_peer', socketId }, 'dead peer — no pong received, terminating');
       this.connectionManager.drop(socketId, CloseCode.SLOW_CONSUMER, 'heartbeat timeout');
     }
 

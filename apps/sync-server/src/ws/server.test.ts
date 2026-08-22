@@ -177,7 +177,7 @@ async function waitForConvergence(docs: Y.Doc[], timeoutMs = 5000): Promise<void
 
 describe('Core Collaboration Loop', () => {
   beforeAll(async () => {
-    server = new SyncServer();
+    server = new SyncServer({ disableRateLimiting: true });
     await server.listen({ port: TEST_PORT, host: '127.0.0.1' });
   });
 

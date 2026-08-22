@@ -10,9 +10,16 @@
  *   DATABASE_URL  - PostgreSQL connection string (optional; enables persistence)
  *   PG_POOL_SIZE  - PG connection pool size (default: 20)
  *   REDIS_URL     - Redis connection URL (optional; enables cross-instance sync)
+ *   LOG_LEVEL     - Pino log level (default: info)
  */
 
+import pino from 'pino';
 import { SyncServer } from './ws/server.js';
+
+const logger = pino({
+  name: 'sync-main',
+  level: process.env.LOG_LEVEL ?? 'info',
+});
 
 const PORT = parseInt(process.env.SYNC_PORT ?? '9001', 10);
 const HOST = process.env.SYNC_HOST ?? '0.0.0.0';
@@ -28,18 +35,23 @@ async function main() {
   });
 
   // Graceful shutdown on SIGTERM (container orchestrator) and SIGINT (Ctrl+C)
-  const shutdown = async () => {
+  let shutdownInProgress = false;
+  const shutdown = async (signal: string) => {
+    if (shutdownInProgress) return;
+    shutdownInProgress = true;
+
+    logger.info({ event: 'shutdown_signal', signal }, `received ${signal} — draining`);
     await server.shutdown();
     process.exit(0);
   };
 
-  process.on('SIGTERM', shutdown);
-  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 
   await server.listen({ port: PORT, host: HOST });
 }
 
 main().catch((err) => {
-  console.error('Fatal error starting sync server:', err);
+  logger.fatal({ event: 'startup_fatal', err }, 'fatal error starting sync server');
   process.exit(1);
 });

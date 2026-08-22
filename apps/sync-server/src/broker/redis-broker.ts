@@ -101,11 +101,11 @@ export class RedisBroker {
     });
 
     this.sub.on('error', (err: Error) => {
-      logger.error({ err }, 'redis subscriber error');
+      logger.error({ event: 'redis_subscriber_error', err }, 'redis subscriber error');
     });
 
     this.pub.on('error', (err: Error) => {
-      logger.error({ err }, 'redis publisher error');
+      logger.error({ event: 'redis_publisher_error', err }, 'redis publisher error');
     });
   }
 
@@ -144,7 +144,7 @@ export class RedisBroker {
     }
 
     logger.info(
-      { instanceId: this.instanceId, antiEntropyMs: ANTI_ENTROPY_INTERVAL_MS },
+      { event: 'redis_broker_started', instanceId: this.instanceId, antiEntropyMs: ANTI_ENTROPY_INTERVAL_MS },
       'redis broker started',
     );
   }
@@ -165,7 +165,7 @@ export class RedisBroker {
     await this.sub.subscribe(...channels);
     this.subscribedDocs.add(docId);
 
-    logger.debug({ docId, instanceId: this.instanceId }, 'subscribed to doc channels');
+    logger.debug({ docId, event: 'redis_doc_subscribed', instanceId: this.instanceId }, 'subscribed to doc channels');
   }
 
   /**
@@ -186,12 +186,12 @@ export class RedisBroker {
     } catch (err) {
       // During shutdown, the connection may already be closing
       if (!this.shuttingDown) {
-        logger.error({ docId, err }, 'failed to unsubscribe from doc channels');
+        logger.error({ docId, event: 'redis_unsubscribe_failed', err }, 'failed to unsubscribe from doc channels');
       }
     }
 
     this.subscribedDocs.delete(docId);
-    logger.debug({ docId }, 'unsubscribed from doc channels');
+    logger.debug({ docId, event: 'redis_doc_unsubscribed' }, 'unsubscribed from doc channels');
   }
 
   /**
@@ -207,7 +207,7 @@ export class RedisBroker {
     };
 
     this.pub.publish(syncChannel(docId), JSON.stringify(envelope)).catch((err: Error) => {
-      logger.error({ docId, err }, 'failed to publish sync update');
+      logger.error({ docId, event: 'redis_publish_sync_failed', err }, 'failed to publish sync update');
     });
   }
 
@@ -223,7 +223,7 @@ export class RedisBroker {
     };
 
     this.pub.publish(awarenessChannel(docId), JSON.stringify(envelope)).catch((err: Error) => {
-      logger.error({ docId, err }, 'failed to publish awareness update');
+      logger.error({ docId, event: 'redis_publish_awareness_failed', err }, 'failed to publish awareness update');
     });
   }
 
@@ -242,9 +242,9 @@ export class RedisBroker {
         'instanceId', this.instanceId,
         'triggeredAt', Date.now().toString(),
       );
-      logger.info({ docId }, 'compaction job queued via XADD');
+      logger.info({ docId, event: 'compaction_queued' }, 'compaction job queued via XADD');
     } catch (err) {
-      logger.error({ docId, err }, 'failed to queue compaction job');
+      logger.error({ docId, event: 'compaction_queue_failed', err }, 'failed to queue compaction job');
     }
   }
 
@@ -257,7 +257,7 @@ export class RedisBroker {
     try {
       envelope = JSON.parse(rawMessage);
     } catch {
-      logger.warn({ channel }, 'invalid JSON in pub/sub message — discarding');
+      logger.warn({ channel, event: 'redis_invalid_json' }, 'invalid JSON in pub/sub message — discarding');
       return;
     }
 
@@ -267,14 +267,14 @@ export class RedisBroker {
     }
 
     if (!envelope.payload || typeof envelope.payload !== 'string') {
-      logger.warn({ channel }, 'missing payload in pub/sub envelope');
+      logger.warn({ channel, event: 'redis_missing_payload' }, 'missing payload in pub/sub envelope');
       return;
     }
 
     // Extract docId from channel name: `doc:{docId}:{type}`
     const match = channel.match(/^doc:(.+?):(sync|awareness|sv)$/);
     if (!match) {
-      logger.warn({ channel }, 'unrecognized channel format');
+      logger.warn({ channel, event: 'redis_unrecognized_channel' }, 'unrecognized channel format');
       return;
     }
 
@@ -320,7 +320,7 @@ export class RedisBroker {
     // via the 'update' event, but with origin 'redis' the sync handler
     // will broadcast without re-publishing to Redis).
 
-    logger.debug({ docId, updateBytes: update.length }, 'applied remote sync update');
+    logger.debug({ docId, event: 'redis_remote_sync_applied', updateBytes: update.length }, 'applied remote sync update');
   }
 
   /**
@@ -330,7 +330,7 @@ export class RedisBroker {
     if (!this.presenceManager) return;
 
     this.presenceManager.applyUpdate(docId, update);
-    logger.debug({ docId }, 'applied remote awareness update');
+    logger.debug({ docId, event: 'redis_remote_awareness_applied' }, 'applied remote awareness update');
   }
 
   /**
@@ -362,7 +362,7 @@ export class RedisBroker {
         };
 
         this.pub.publish(syncChannel(docId), JSON.stringify(envelope)).catch((err: Error) => {
-          logger.error({ docId, err }, 'failed to publish anti-entropy diff');
+          logger.error({ docId, event: 'anti_entropy_diff_publish_failed', err }, 'failed to publish anti-entropy diff');
         });
 
         logger.debug(
@@ -371,7 +371,7 @@ export class RedisBroker {
         );
       }
     } catch (err) {
-      logger.error({ docId, err }, 'anti-entropy diff computation failed');
+      logger.error({ docId, event: 'anti_entropy_diff_failed', err }, 'anti-entropy diff computation failed');
     }
   }
 
@@ -395,7 +395,7 @@ export class RedisBroker {
       try {
         await this.pub.publish(stateVectorChannel(docId), JSON.stringify(envelope));
       } catch (err) {
-        logger.error({ docId, err }, 'failed to publish state vector');
+        logger.error({ docId, event: 'anti_entropy_sv_publish_failed', err }, 'failed to publish state vector');
       }
     }
 
@@ -415,7 +415,7 @@ export class RedisBroker {
    */
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
-    logger.info('redis broker shutting down');
+    logger.info({ event: 'redis_broker_shutdown_start' }, 'redis broker shutting down');
 
     if (this.antiEntropyTimer) {
       clearInterval(this.antiEntropyTimer);
@@ -436,7 +436,7 @@ export class RedisBroker {
     } catch { /* swallow */ }
 
     this.started = false;
-    logger.info('redis broker shutdown complete');
+    logger.info({ event: 'redis_broker_shutdown_complete' }, 'redis broker shutdown complete');
   }
 
   /** Whether the broker is connected and active. */

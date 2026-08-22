@@ -8,6 +8,7 @@
  * - Manages lifecycle flushes (idle disconnect, LRU eviction, shutdown)
  * - Triggers background compaction after flush
  * - Broadcasts SYNC_DEGRADED awareness flag when persistence is unavailable
+ * - Reports flush failures to Prometheus counter                ← Chunk 5
  */
 
 import { Pool } from 'pg';
@@ -15,6 +16,7 @@ import * as Y from 'yjs';
 import pino from 'pino';
 import { DocumentPersistence } from '@collab/crdt-persistence';
 import type { DocumentRegistry, DocEntry } from '../doc/registry.js';
+import { flushFailures, flushDuration } from '../telemetry/metrics.js';
 
 const logger = pino({ name: 'persistence-bridge' });
 
@@ -63,9 +65,9 @@ export class PersistenceBridge {
     // Log degraded mode transitions
     this.persistence.onDegraded((docId, degraded) => {
       if (degraded) {
-        logger.warn({ docId }, 'doc entered degraded mode — persistence unavailable');
+        logger.warn({ docId, event: 'doc_degraded' }, 'doc entered degraded mode — persistence unavailable');
       } else {
-        logger.info({ docId }, 'doc recovered from degraded mode');
+        logger.info({ docId, event: 'doc_recovered' }, 'doc recovered from degraded mode');
       }
     });
   }
@@ -85,12 +87,13 @@ export class PersistenceBridge {
         const result = await this.persistence.load(docId);
         if (!result) {
           // No persisted state — doc starts empty (same as chunk 1 behavior)
-          logger.debug({ docId }, 'no persisted state — doc starts empty');
+          logger.debug({ docId, event: 'hydration_empty' }, 'no persisted state — doc starts empty');
           return null;
         }
 
         logger.info({
           docId,
+          event: 'hydration_complete',
           snapshotSeq: result.snapshotSeq.toString(),
           usedFullReplay: result.usedFullReplay,
           stateBytes: result.stateUpdate.length,
@@ -98,12 +101,12 @@ export class PersistenceBridge {
 
         return result.stateUpdate;
       } catch (err) {
-        logger.error({ docId, err }, 'persistence hydration failed — doc starts empty');
+        logger.error({ docId, event: 'hydration_failed', err }, 'persistence hydration failed — doc starts empty');
         return null;
       }
     });
 
-    logger.info('persistence bridge attached to document registry');
+    logger.info({ event: 'bridge_attached' }, 'persistence bridge attached to document registry');
   }
 
   /**
@@ -131,7 +134,7 @@ export class PersistenceBridge {
 
       const accepted = this.persistence.appendUpdate(docId, update, originUid);
       if (!accepted) {
-        logger.warn({ docId }, 'update rejected — doc is in degraded mode');
+        logger.warn({ docId, event: 'update_rejected_degraded' }, 'update rejected — doc is in degraded mode');
       }
     };
 
@@ -143,7 +146,7 @@ export class PersistenceBridge {
       compactionTimer: null,
     });
 
-    logger.debug({ docId }, 'doc persistence hooks installed');
+    logger.debug({ docId, event: 'persistence_hooks_installed' }, 'doc persistence hooks installed');
   }
 
   /**
@@ -165,13 +168,17 @@ export class PersistenceBridge {
       clearTimeout(state.compactionTimer);
     }
 
-    // Flush pending writes
+    // Flush pending writes — instrument with metrics
     if (this.persistence.hasPendingWrites(docId)) {
+      const flushEnd = flushDuration.startTimer({ reason });
       try {
         await this.persistence.flushDoc(docId);
-        logger.info({ docId, reason }, 'lifecycle flush completed');
+        flushEnd();
+        logger.info({ docId, event: 'lifecycle_flush_complete', reason }, 'lifecycle flush completed');
       } catch (err) {
-        logger.error({ docId, reason, err }, 'lifecycle flush failed');
+        flushEnd();
+        flushFailures.inc();
+        logger.error({ docId, event: 'lifecycle_flush_failed', reason, err }, 'lifecycle flush failed');
       }
     }
 
@@ -179,11 +186,11 @@ export class PersistenceBridge {
     // otherwise fall back to in-process compaction.
     if (this.compactionTrigger) {
       this.compactionTrigger(docId).catch((err) => {
-        logger.error({ docId, err }, 'redis compaction trigger failed');
+        logger.error({ docId, event: 'compaction_trigger_failed', err }, 'redis compaction trigger failed');
       });
     } else {
       this.persistence.compactIfNeeded(docId).catch((err) => {
-        logger.error({ docId, err }, 'post-teardown compaction failed');
+        logger.error({ docId, event: 'compaction_failed', err }, 'post-teardown compaction failed');
       });
     }
 
@@ -191,7 +198,7 @@ export class PersistenceBridge {
     this.persistence.removeDoc(docId);
     this.docStates.delete(docId);
 
-    logger.debug({ docId, reason }, 'doc persistence teardown complete');
+    logger.debug({ docId, event: 'persistence_teardown_complete', reason }, 'doc persistence teardown complete');
   }
 
   /**
@@ -206,7 +213,7 @@ export class PersistenceBridge {
    */
   start(): void {
     this.persistence.start();
-    logger.info('persistence bridge started');
+    logger.info({ event: 'bridge_started' }, 'persistence bridge started');
   }
 
   /**
@@ -215,7 +222,7 @@ export class PersistenceBridge {
    * 2. Shut down the persistence layer (flushes + closes pool)
    */
   async shutdown(): Promise<void> {
-    logger.info('persistence bridge shutting down');
+    logger.info({ event: 'bridge_shutdown_start' }, 'persistence bridge shutting down');
 
     // Tear down all doc persistence states (without flushing individually
     // since the persistence.shutdown() does a flushAll with deadline)
@@ -229,7 +236,7 @@ export class PersistenceBridge {
     // This will flush all pending writes with a drain deadline
     await this.persistence.shutdown();
 
-    logger.info('persistence bridge shutdown complete');
+    logger.info({ event: 'bridge_shutdown_complete' }, 'persistence bridge shutdown complete');
   }
 
   /**

@@ -36,6 +36,42 @@ services:
       timeout: 3s
       retries: 5
 
+  # Envoy L7 proxy — TLS termination, ring-hash on docId, WS passthrough
+  envoy:
+    image: envoyproxy/envoy:v1.31-latest
+    container_name: collab-envoy
+    restart: unless-stopped
+    ports:
+      - "443:443"       # HTTPS/WSS
+      - "80:80"         # HTTP → HTTPS redirect
+      - "9901:9901"     # Envoy admin dashboard
+    volumes:
+      - ./envoy.yaml:/etc/envoy/envoy.yaml:ro
+      - ./certs:/etc/envoy/certs:ro
+    depends_on:
+      - sync-server
+    command: ["envoy", "-c", "/etc/envoy/envoy.yaml", "--log-level", "info"]
+
+  # Sync server — uWebSockets.js realtime server (hot path)
+  sync-server:
+    build:
+      context: ../
+      dockerfile: infra/Dockerfile.sync-server
+    container_name: collab-sync-server
+    restart: unless-stopped
+    ports:
+      - "9001:9001"
+    environment:
+      SYNC_PORT: "9001"
+      DATABASE_URL: "postgresql://collab:collab_dev_password@postgres:5432/collab"
+      REDIS_URL: "redis://redis:6379"
+      TICKET_SECRET: "${TICKET_SECRET:-dev-secret-change-me}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
 volumes:
   pgdata:
   redisdata:
