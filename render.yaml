@@ -4,17 +4,14 @@
 services:
   - type: web
     name: realtime-colab
-    runtime: node
+    # Docker (Debian trixie) because uWebSockets.js needs glibc >= 2.38,
+    # newer than Render's native Node runtime provides.
+    runtime: docker
+    dockerfilePath: ./Dockerfile
     plan: free
-    # NODE_ENV=production would make npm skip devDependencies (TypeScript, Vite)
-    # that the build needs, so include them explicitly.
-    buildCommand: npm ci --include=dev && npm run build
-    startCommand: npm start
     healthCheckPath: /health
     autoDeploy: true
     envVars:
-      - key: NODE_VERSION
-        value: "22"
       - key: NODE_ENV
         value: production
       - key: DATABASE_URL
