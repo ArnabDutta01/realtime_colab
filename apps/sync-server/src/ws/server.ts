@@ -72,6 +72,7 @@ export interface ServerConfig {
 }
 
 const TICKET_SECRET = process.env.TICKET_SECRET ?? '';
+const TRUST_PROXY = process.env.TRUST_PROXY === 'true';
 
 /** Per-socket user data attached by uWS */
 interface SocketData {
@@ -97,6 +98,13 @@ export class SyncServer {
   private rateLimiter: UpgradeRateLimiter;
   private rateLimitingEnabled: boolean;
   private isShuttingDown = false;
+  /**
+   * Inbound frames received while a socket's open() setup (hydration, listener
+   * and persistence wiring) is still running. They are replayed through the
+   * normal handler once setup completes, so no edit is applied before the
+   * broadcast/persistence hooks exist.
+   */
+  private pendingMessages = new Map<string, Uint8Array[]>();
   private logger = baseLogger;
 
   constructor(config?: { databaseUrl?: string; poolSize?: number; redisUrl?: string; disableRateLimiting?: boolean }) {
@@ -212,7 +220,10 @@ export class SyncServer {
 
         // Rate limiting: 5 upgrade attempts / 10s / IP
         if (this.rateLimitingEnabled) {
-          const ip = Buffer.from(res.getRemoteAddressAsText()).toString();
+          // Behind a proxy (TRUST_PROXY=true) every connection shares the
+          // proxy's address, which would rate-limit all users as one IP.
+          const forwarded = TRUST_PROXY ? req.getHeader('x-forwarded-for').split(',')[0].trim() : '';
+          const ip = forwarded || Buffer.from(res.getRemoteAddressAsText()).toString();
           if (!this.rateLimiter.allow(ip)) {
             rateLimitRejections.inc();
             res.writeStatus('429 Too Many Requests').end('rate limit exceeded');
@@ -232,9 +243,17 @@ export class SyncServer {
         const params = new URLSearchParams(queryString);
         const ticket = params.get('t');
 
+        if (TICKET_SECRET && !ticket) {
+          // A secret is configured, so every connection must present a ticket.
+          // Without this check, omitting `?t=` fell through to the anonymous
+          // dev path below and granted editor access to any document.
+          res.writeStatus('401 Unauthorized').end('missing ticket');
+          return;
+        }
+
         if (TICKET_SECRET && ticket) {
           try {
-            const decoded = jwt.verify(ticket, TICKET_SECRET) as {
+            const decoded = jwt.verify(ticket, TICKET_SECRET, { algorithms: ['HS256'] }) as {
               sub: string; docId: string; role: string;
               displayName: string; avatarColor: string;
             };
@@ -251,7 +270,8 @@ export class SyncServer {
             return;
           }
         } else {
-          // Fallback for dev/testing without ticket validation
+          // Dev/testing only: no TICKET_SECRET configured (index.ts refuses to
+          // start this way when NODE_ENV=production).
           userId = params.get('userId') || `anon-${randomUUID().slice(0, 8)}`;
           role = (params.get('role') as 'viewer' | 'commenter' | 'editor') || 'editor';
           displayName = params.get('name') || `User ${userId.slice(0, 6)}`;
@@ -285,6 +305,7 @@ export class SyncServer {
       /* --- Open --- */
       open: async (ws) => {
         const data = ws.getUserData();
+        this.pendingMessages.set(data.socketId, []);
         const log = this.logger.child({
           socketId: data.socketId,
           docId: data.docId,
@@ -423,6 +444,13 @@ export class SyncServer {
               const awarenessMsg = encodeAwarenessMessage(awarenessState);
               this.connectionManager.sendTo(data.socketId, awarenessMsg);
             }
+
+            // Setup finished — replay any frames the client sent meanwhile.
+            const queued = this.pendingMessages.get(data.socketId) ?? [];
+            this.pendingMessages.delete(data.socketId);
+            for (const frame of queued) {
+              this.handleMessage(data, frame);
+            }
           } catch (err) {
             hydrationStatus = 'error';
             hydrationEnd({ status: hydrationStatus });
@@ -430,7 +458,12 @@ export class SyncServer {
           }
         } catch (err) {
           log.error({ event: 'ws_open_failed', err }, 'failed during open');
-          ws.end(CloseCode.AUTH_FAILED, 'initialization failed');
+          this.pendingMessages.delete(data.socketId);
+          try {
+            ws.end(CloseCode.AUTH_FAILED, 'initialization failed');
+          } catch {
+            // Socket already closed by the client — nothing to do.
+          }
         }
       },
 
@@ -448,101 +481,16 @@ export class SyncServer {
           return;
         }
 
-        const messageData = new Uint8Array(message);
+        // uWS reuses the ArrayBuffer after this callback returns — copy it.
+        const messageData = new Uint8Array(message.slice(0));
 
-        let decoded;
-        try {
-          decoded = decodeMessage(messageData);
-        } catch (err) {
-          if (err instanceof MalformedFrameError) {
-            this.logger.warn({
-              event: 'malformed_frame',
-              socketId: data.socketId,
-              docId: data.docId,
-              userId: data.userId,
-              err: err.message,
-            }, 'malformed frame');
-          } else {
-            this.logger.error({
-              event: 'decode_error',
-              socketId: data.socketId,
-              docId: data.docId,
-              userId: data.userId,
-              err,
-            }, 'unexpected decode error');
-          }
+        const pending = this.pendingMessages.get(data.socketId);
+        if (pending) {
+          pending.push(messageData);
           return;
         }
 
-        switch (decoded.type) {
-          case MessageType.SYNC: {
-            wsMessages.inc({ type: 'sync' });
-
-            // Per-message role enforcement: only editors can send sync updates
-            if (data.role !== 'editor') {
-              roleViolations.inc();
-              const dropped = this.connectionManager.recordRoleViolation(data.socketId);
-              if (dropped) {
-                this.logger.warn({
-                  event: 'role_violation_drop',
-                  socketId: data.socketId,
-                  docId: data.docId,
-                  userId: data.userId,
-                  role: data.role,
-                }, 'dropped after role violations');
-              }
-              return;
-            }
-
-            // Chunk 2: reject updates if the doc is in degraded mode
-            if (this.persistenceBridge?.isDegraded(data.docId)) {
-              this.logger.warn({
-                event: 'update_rejected_degraded',
-                socketId: data.socketId,
-                docId: data.docId,
-                userId: data.userId,
-              }, 'rejecting update — doc is degraded');
-              return;
-            }
-
-            const session = this.connectionManager.getSession(data.socketId);
-            if (session) {
-              this.syncHandler.handleSyncMessage(session, data.docId, decoded.payload);
-            }
-            break;
-          }
-
-          case MessageType.AWARENESS: {
-            wsMessages.inc({ type: 'awareness' });
-            // Awareness updates are accepted from all roles
-            this.presenceManager.applyUpdate(data.docId, decoded.payload);
-            break;
-          }
-
-          case MessageType.AUTH: {
-            wsMessages.inc({ type: 'auth' });
-            // Mid-session token refresh — Chunk 4 concern
-            this.logger.debug({
-              event: 'auth_message',
-              socketId: data.socketId,
-              docId: data.docId,
-              userId: data.userId,
-            }, 'AUTH message received (not yet implemented)');
-            break;
-          }
-
-          case MessageType.PING_PONG: {
-            wsMessages.inc({ type: 'ping_pong' });
-            if (decoded.kind === PingPongKind.PONG) {
-              this.heartbeatManager.recordPong(data.socketId);
-            } else if (decoded.kind === PingPongKind.PING) {
-              // Client sent a ping — reply with pong
-              const pong = encodePongMessage(decoded.timestamp);
-              this.connectionManager.sendTo(data.socketId, pong);
-            }
-            break;
-          }
-        }
+        this.handleMessage(data, messageData);
       },
 
       /* --- Close --- */
@@ -559,6 +507,8 @@ export class SyncServer {
         // Update metrics
         wsConnections.dec();
 
+        this.pendingMessages.delete(data.socketId);
+
         // Clean up awareness state for this client
         this.presenceManager.removeClient(data.docId, data.awarenessClientId);
 
@@ -574,6 +524,121 @@ export class SyncServer {
     });
 
     return app;
+  }
+
+
+  /**
+   * Process one decoded-ready inbound frame. Never throws: a malformed or
+   * hostile payload must not crash the process (it would disconnect everyone).
+   */
+  private handleMessage(data: SocketData, messageData: Uint8Array): void {
+    try {
+      this.processMessage(data, messageData);
+    } catch (err) {
+      this.logger.warn({
+        event: 'message_processing_failed',
+        socketId: data.socketId,
+        docId: data.docId,
+        userId: data.userId,
+        err,
+      }, 'failed to process inbound message — dropped');
+    }
+  }
+
+  private processMessage(data: SocketData, messageData: Uint8Array): void {
+    let decoded;
+    try {
+      decoded = decodeMessage(messageData);
+    } catch (err) {
+      if (err instanceof MalformedFrameError) {
+        this.logger.warn({
+          event: 'malformed_frame',
+          socketId: data.socketId,
+          docId: data.docId,
+          userId: data.userId,
+          err: err.message,
+        }, 'malformed frame');
+      } else {
+        this.logger.error({
+          event: 'decode_error',
+          socketId: data.socketId,
+          docId: data.docId,
+          userId: data.userId,
+          err,
+        }, 'unexpected decode error');
+      }
+      return;
+    }
+
+    switch (decoded.type) {
+      case MessageType.SYNC: {
+        wsMessages.inc({ type: 'sync' });
+
+        // Per-message role enforcement: only editors can send sync updates
+        if (data.role !== 'editor') {
+          roleViolations.inc();
+          const dropped = this.connectionManager.recordRoleViolation(data.socketId);
+          if (dropped) {
+            this.logger.warn({
+              event: 'role_violation_drop',
+              socketId: data.socketId,
+              docId: data.docId,
+              userId: data.userId,
+              role: data.role,
+            }, 'dropped after role violations');
+          }
+          return;
+        }
+
+        // Chunk 2: reject updates if the doc is in degraded mode
+        if (this.persistenceBridge?.isDegraded(data.docId)) {
+          this.logger.warn({
+            event: 'update_rejected_degraded',
+            socketId: data.socketId,
+            docId: data.docId,
+            userId: data.userId,
+          }, 'rejecting update — doc is degraded');
+          return;
+        }
+
+        const session = this.connectionManager.getSession(data.socketId);
+        if (session) {
+          this.syncHandler.handleSyncMessage(session, data.docId, decoded.payload);
+        }
+        break;
+      }
+
+      case MessageType.AWARENESS: {
+        wsMessages.inc({ type: 'awareness' });
+        // Awareness updates are accepted from all roles
+        this.presenceManager.applyUpdate(data.docId, decoded.payload);
+        break;
+      }
+
+      case MessageType.AUTH: {
+        wsMessages.inc({ type: 'auth' });
+        // Mid-session token refresh — Chunk 4 concern
+        this.logger.debug({
+          event: 'auth_message',
+          socketId: data.socketId,
+          docId: data.docId,
+          userId: data.userId,
+        }, 'AUTH message received (not yet implemented)');
+        break;
+      }
+
+      case MessageType.PING_PONG: {
+        wsMessages.inc({ type: 'ping_pong' });
+        if (decoded.kind === PingPongKind.PONG) {
+          this.heartbeatManager.recordPong(data.socketId);
+        } else if (decoded.kind === PingPongKind.PING) {
+          // Client sent a ping — reply with pong
+          const pong = encodePongMessage(decoded.timestamp);
+          this.connectionManager.sendTo(data.socketId, pong);
+        }
+        break;
+      }
+    }
   }
 
   /** Snapshot total buffered bytes across all sessions for the gauge. */

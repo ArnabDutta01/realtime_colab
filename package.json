@@ -7,9 +7,10 @@
     "workers/*"
   ],
   "scripts": {
-    "build": "npm run build --workspaces --if-present",
+    "build": "npm run build -w packages/protocol -w packages/crdt-persistence -w apps/api -w apps/sync-server -w apps/web",
     "test": "npm run test --workspaces --if-present",
-    "lint": "npm run lint --workspaces --if-present"
+    "lint": "npm run lint --workspaces --if-present",
+    "start": "node scripts/start.mjs"
   },
   "engines": {
     "node": ">=22.0.0"

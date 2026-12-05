@@ -21,13 +21,17 @@ const logger = pino({
   level: process.env.LOG_LEVEL ?? 'info',
 });
 
-const PORT = parseInt(process.env.SYNC_PORT ?? '9001', 10);
+const PORT = parseInt(process.env.SYNC_PORT ?? process.env.PORT ?? '9001', 10);
 const HOST = process.env.SYNC_HOST ?? '0.0.0.0';
 const DATABASE_URL = process.env.DATABASE_URL;
 const PG_POOL_SIZE = parseInt(process.env.PG_POOL_SIZE ?? '20', 10);
 const REDIS_URL = process.env.REDIS_URL;
 
 async function main() {
+  if (process.env.NODE_ENV === 'production' && !process.env.TICKET_SECRET) {
+    throw new Error('TICKET_SECRET must be set in production (otherwise connections are unauthenticated)');
+  }
+
   const server = new SyncServer({
     databaseUrl: DATABASE_URL,
     poolSize: PG_POOL_SIZE,

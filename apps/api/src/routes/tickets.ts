@@ -49,9 +49,14 @@ export async function ticketRoutes(app: FastifyInstance, config: Config): Promis
         avatarColor: user.avatarColor,
       });
 
+      // No explicit sync URL → same origin as this request (the API forwards
+      // /d/* upgrades to the sync server). request.protocol honors trustProxy.
+      const base = config.syncServerUrl
+        || `${request.protocol === 'https' ? 'wss' : 'ws'}://${request.host}`;
+
       reply.send({
         ticket,
-        syncUrl: `${config.syncServerUrl}/d/${docId}`,
+        syncUrl: `${base}/d/${encodeURIComponent(docId)}`,
       });
     },
   );

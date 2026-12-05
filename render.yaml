@@ -1,0 +1,25 @@
+# Render Blueprint — one free web service running the web app, API and
+# realtime sync server together (see scripts/start.mjs).
+# Database: use a free Neon Postgres and paste its URL as DATABASE_URL.
+services:
+  - type: web
+    name: realtime-colab
+    runtime: node
+    plan: free
+    # NODE_ENV=production would make npm skip devDependencies (TypeScript, Vite)
+    # that the build needs, so include them explicitly.
+    buildCommand: npm ci --include=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        sync: false # prompted on first deploy — paste the Neon connection string
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: TICKET_SECRET
+        generateValue: true

@@ -17,20 +17,48 @@ export interface Config {
   ticketTtlSeconds: number;
   /** CORS allowed origins. */
   corsOrigin: string | string[];
-  /** Sync server WebSocket URL template for clients. */
+  /**
+   * Public sync server WebSocket base URL handed to clients. Empty means
+   * "same origin as the API request" (single-service deploy).
+   */
   syncServerUrl: string;
+  /** Directory of the built web app to serve; empty disables static hosting. */
+  webDistDir: string;
+  /** Internal sync server port that /d/* WebSocket upgrades are forwarded to; 0 disables. */
+  syncProxyPort: number;
 }
 
+const DEV_SESSION_SECRET = 'dev-session-secret-change-in-production';
+const DEV_TICKET_SECRET = 'dev-ticket-secret-change-in-production';
+
 export function loadConfig(): Config {
-  return {
-    port: parseInt(process.env.API_PORT ?? '3001', 10),
+  const isProd = process.env.NODE_ENV === 'production';
+  const config: Config = {
+    port: parseInt(process.env.API_PORT ?? process.env.PORT ?? '3001', 10),
     host: process.env.API_HOST ?? '0.0.0.0',
     databaseUrl: process.env.DATABASE_URL ?? 'postgresql://collab:collab_dev_password@localhost:5432/collab',
-    sessionSecret: process.env.SESSION_SECRET ?? 'dev-session-secret-change-in-production',
-    ticketSecret: process.env.TICKET_SECRET ?? 'dev-ticket-secret-change-in-production',
+    sessionSecret: process.env.SESSION_SECRET ?? DEV_SESSION_SECRET,
+    ticketSecret: process.env.TICKET_SECRET ?? DEV_TICKET_SECRET,
     sessionTtlSeconds: parseInt(process.env.SESSION_TTL_SECONDS ?? '86400', 10), // 24h
     ticketTtlSeconds: parseInt(process.env.TICKET_TTL_SECONDS ?? '60', 10),
     corsOrigin: process.env.CORS_ORIGIN ?? 'http://localhost:5173',
-    syncServerUrl: process.env.SYNC_SERVER_URL ?? 'ws://localhost:9001',
+    syncServerUrl: process.env.SYNC_SERVER_URL ?? (isProd ? '' : 'ws://localhost:9001'),
+    webDistDir: process.env.WEB_DIST_DIR ?? '',
+    syncProxyPort: parseInt(process.env.SYNC_PROXY_PORT ?? '0', 10),
   };
+
+  if (isProd) {
+    // Forgeable sessions/tickets if the well-known dev defaults leak into prod.
+    if (config.sessionSecret === DEV_SESSION_SECRET || config.sessionSecret.length < 32) {
+      throw new Error('SESSION_SECRET must be set to a random value of at least 32 chars in production');
+    }
+    if (config.ticketSecret === DEV_TICKET_SECRET || config.ticketSecret.length < 32) {
+      throw new Error('TICKET_SECRET must be set to a random value of at least 32 chars in production');
+    }
+    if (!process.env.DATABASE_URL) {
+      throw new Error('DATABASE_URL must be set in production');
+    }
+  }
+
+  return config;
 }
