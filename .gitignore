@@ -6,3 +6,7 @@ dist/
 .DS_Store
 coverage/
 plan.md
+
+# TLS private keys — generate locally, never commit
+infra/certs/*.key
+.neon

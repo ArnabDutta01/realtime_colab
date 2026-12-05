@@ -361,7 +361,8 @@ export class SyncServer {
 
             // Set up the doc update listener and persistence hooks (only on first subscriber)
             const entry = this.docRegistry.getEntry(data.docId);
-            if (entry && entry.subscriberCount === 1) {
+            if (entry && !entry.hooksInstalled) {
+              entry.hooksInstalled = true;
               this.syncHandler.setupDocUpdateListener(data.docId, doc);
 
               // Chunk 2: install persistence hooks (update listener → append writer)

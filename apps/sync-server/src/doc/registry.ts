@@ -22,6 +22,13 @@ const logger = pino({ name: 'doc-registry' });
 export interface DocEntry {
   doc: Y.Doc;
   subscriberCount: number;
+  /**
+   * True once broadcast/persistence/broker hooks are installed on `doc`.
+   * Set by the first subscriber to finish setup (not "subscriberCount === 1":
+   * with slow hydration several subscribers can be counted before any of
+   * them gets to install the hooks, and then nobody would).
+   */
+  hooksInstalled?: boolean;
   /** Buffered inbound updates received while hydration was in progress. */
   pendingUpdates: Uint8Array[];
   /** True while the doc is being hydrated from storage. */
