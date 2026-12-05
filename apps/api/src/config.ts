@@ -31,12 +31,18 @@ export interface Config {
 const DEV_SESSION_SECRET = 'dev-session-secret-change-in-production';
 const DEV_TICKET_SECRET = 'dev-ticket-secret-change-in-production';
 
+/** Trim whitespace and one pair of wrapping quotes (common when pasting from a .env file). */
+export function cleanEnv(value: string | undefined): string | undefined {
+  const v = value?.trim().replace(/^(['"])(.*)\1$/, '$2');
+  return v || undefined;
+}
+
 export function loadConfig(): Config {
   const isProd = process.env.NODE_ENV === 'production';
   const config: Config = {
     port: parseInt(process.env.API_PORT ?? process.env.PORT ?? '3001', 10),
     host: process.env.API_HOST ?? '0.0.0.0',
-    databaseUrl: process.env.DATABASE_URL ?? 'postgresql://collab:collab_dev_password@localhost:5432/collab',
+    databaseUrl: cleanEnv(process.env.DATABASE_URL) ?? 'postgresql://collab:collab_dev_password@localhost:5432/collab',
     sessionSecret: process.env.SESSION_SECRET ?? DEV_SESSION_SECRET,
     ticketSecret: process.env.TICKET_SECRET ?? DEV_TICKET_SECRET,
     sessionTtlSeconds: parseInt(process.env.SESSION_TTL_SECONDS ?? '86400', 10), // 24h

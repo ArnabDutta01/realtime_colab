@@ -23,7 +23,8 @@ const logger = pino({
 
 const PORT = parseInt(process.env.SYNC_PORT ?? process.env.PORT ?? '9001', 10);
 const HOST = process.env.SYNC_HOST ?? '0.0.0.0';
-const DATABASE_URL = process.env.DATABASE_URL;
+// Trim whitespace and one pair of wrapping quotes (common when pasting from a .env file).
+const DATABASE_URL = process.env.DATABASE_URL?.trim().replace(/^(['"])(.*)\1$/, '$2') || undefined;
 const PG_POOL_SIZE = parseInt(process.env.PG_POOL_SIZE ?? '20', 10);
 const REDIS_URL = process.env.REDIS_URL;
 
